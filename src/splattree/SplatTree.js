@@ -1,5 +1,63 @@
 import * as THREE from 'three';
 import { delayedExecute } from '../Util.js';
+import { SplatRenderMode } from '../SplatRenderMode.js';
+
+const tempExpandCenter = new THREE.Vector3();
+const tempExpandScale = new THREE.Vector3();
+const tempExpandRotation = new THREE.Quaternion();
+const tempExpandColor = new THREE.Vector4();
+const tempExpandMin = new THREE.Vector3();
+const tempExpandMax = new THREE.Vector3();
+
+/**
+ * Computes the maximum radius a splat can occupy during a raycast, i.e. the largest
+ * sphere the raycaster may test against this splat. For the default (non-ellipsoid) raycast
+ * this is the average of the splat's scale components; for the true ellipsoid raycast the
+ * splat is scaled by `log10(alpha) * 2.0`, so the largest scale component times that factor
+ * is used as a conservative upper bound.
+ */
+function maxSplatRaycastRadius(splatMesh, splatIndex) {
+    splatMesh.getSplatCenter(splatIndex, tempExpandCenter);
+    splatMesh.getSplatScaleAndRotation(splatIndex, tempExpandScale, tempExpandRotation);
+    splatMesh.getSplatColor(splatIndex, tempExpandColor);
+
+    const averageRadius = splatMesh.splatRenderMode === SplatRenderMode.ThreeD ?
+                          (tempExpandScale.x + tempExpandScale.y + tempExpandScale.z) / 3.0 :
+                          (tempExpandScale.x + tempExpandScale.y) * 0.5;
+    const uniformScale = Math.log10(tempExpandColor.w) * 2.0;
+    const ellipsoidRadius = Math.max(tempExpandScale.x, tempExpandScale.y, tempExpandScale.z) *
+                            Math.max(0.0, uniformScale);
+    return Math.max(averageRadius, ellipsoidRadius);
+}
+
+/**
+ * Expands the bounding box of each node in a converted splat tree so that it fully contains
+ * the extents of the splats whose centers it holds, and unions the expanded boxes of all
+ * descendant nodes into their ancestors.
+ *
+ * Splat tree nodes are populated based on splat centers only and their bounds are never
+ * expanded to account for the sizes of the splats themselves. Because the raycaster prunes
+ * nodes via ray-box intersection tests, a splat that is large relative to its leaf node could
+ * stick out of the node's bounds, and rays hitting only the protruding part of the splat were
+ * discarded before the splat was ever tested (see issue #456). Expanding node bounds by the
+ * maximum raycast radius of the contained splats makes that pruning conservative and correct.
+ */
+export function expandSplatTreeNodeBounds(node, splatMesh) {
+    if (node.data && node.data.indexes) {
+        for (let i = 0; i < node.data.indexes.length; i++) {
+            const radius = maxSplatRaycastRadius(splatMesh, node.data.indexes[i]);
+            splatMesh.getSplatCenter(node.data.indexes[i], tempExpandCenter);
+            tempExpandMin.copy(tempExpandCenter).subScalar(radius);
+            tempExpandMax.copy(tempExpandCenter).addScalar(radius);
+            node.boundingBox.expandByPoint(tempExpandMin);
+            node.boundingBox.expandByPoint(tempExpandMax);
+        }
+    }
+    for (let i = 0; i < node.children.length; i++) {
+        expandSplatTreeNodeBounds(node.children[i], splatMesh);
+        node.boundingBox.union(node.children[i].boundingBox);
+    }
+}
 
 class SplatTreeNode {
 
@@ -58,6 +116,8 @@ class SplatSubTree {
 
         convertedSubTree.splatMesh = splatMesh;
         convertedSubTree.rootNode = SplatSubTree.convertWorkerSubTreeNode(workerSubTree.rootNode);
+
+        expandSplatTreeNodeBounds(convertedSubTree.rootNode, splatMesh);
 
 
         const visitLeavesFromNode = (node, visitFunc) => {
